@@ -1047,7 +1047,50 @@ app.post('/api/submit-return', limiterSubmit, upload.any(), async (req, res) => 
             });
         }
 
-        // Permitir órdenes duplicadas (validación desactivada temporalmente)
+        // REGLA DE NEGOCIO: solo se permite una solicitud por orden de Shopify.
+        // La consulta evita procesar/subir archivos cuando la solicitud ya existe.
+        // El índice UNIQUE de order_id sigue siendo la protección definitiva ante
+        // dos peticiones simultáneas.
+        const [existingRequests] = await executeQuery(
+            `SELECT order_id, order_number, payment_status, created_at
+             FROM returns_requests
+             WHERE order_id = ?
+             LIMIT 1`,
+            [orderIdForStorage]
+        );
+
+        if (existingRequests && existingRequests.length > 0) {
+            const existingRequest = existingRequests[0];
+            console.warn(
+                `⚠️ Solicitud duplicada bloqueada: order_id="${orderIdForStorage}"`
+            );
+
+            // Limpiar archivos temporales recibidos por Multer.
+            await Promise.all((files || []).map(async (file) => {
+                if (file.path) {
+                    try {
+                        await fs.promises.unlink(file.path);
+                    } catch (cleanupError) {
+                        if (cleanupError.code !== 'ENOENT') {
+                            console.warn(
+                                '⚠️ No se pudo limpiar archivo temporal:',
+                                cleanupError.message
+                            );
+                        }
+                    }
+                }
+            }));
+
+            return res.status(409).json({
+                success: false,
+                code: 'ORDER_ALREADY_HAS_REQUEST',
+                message: 'Esta orden ya tiene una solicitud de devolución o cambio registrada. No es posible crear otra solicitud para la misma orden.',
+                requestId: existingRequest.order_id,
+                orderNumber: existingRequest.order_number || String(orderNumber || '').replace(/^#/, '').trim() || null,
+                requestStatus: existingRequest.payment_status || 'pending',
+                createdAt: existingRequest.created_at || null
+            });
+        }
 
         // Guardar en DB
         const filesMeta = await Promise.all((files || []).map(async (f) => {
@@ -1101,18 +1144,80 @@ app.post('/api/submit-return', limiterSubmit, upload.any(), async (req, res) => 
                 : `INSERT INTO returns_requests (order_id, order_number, contact_email, customer_name, return_type, items_json, files_json, amount)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
 
-        const [result] = await executeQuery(insertSQL, [
-            String(orderIdForStorage || ''),
-            normalizedOrderNumber || null,
-            String(contactEmail || ''),
-            String(customerName || ''),
-            String(returnType || ''),
-            JSON.stringify(items),
-            JSON.stringify(filesMeta),
-            amountToPay
-        ]);
+        let insertResult;
 
-        // order_id es la clave primaria, úsalo como identificador
+        try {
+            [insertResult] = await executeQuery(insertSQL, [
+                String(orderIdForStorage || ''),
+                normalizedOrderNumber || null,
+                String(contactEmail || ''),
+                String(customerName || ''),
+                String(returnType || ''),
+                JSON.stringify(items),
+                JSON.stringify(filesMeta),
+                amountToPay
+            ]);
+        } catch (insertError) {
+            // La consulta previa no basta ante dos solicitudes concurrentes.
+            // PostgreSQL (23505) y MySQL (ER_DUP_ENTRY) notifican el conflicto
+            // gracias al índice UNIQUE existente sobre order_id.
+            const isDuplicateOrder =
+                insertError.code === '23505' ||
+                insertError.code === 'ER_DUP_ENTRY' ||
+                insertError.errno === 1062;
+
+            if (!isDuplicateOrder) {
+                throw insertError;
+            }
+
+            console.warn(
+                `⚠️ Conflicto de unicidad al crear solicitud para order_id="${orderIdForStorage}". Se recuperará la solicitud existente.`
+            );
+
+            // Limpiar archivos temporales recibidos por Multer.
+            await Promise.all((files || []).map(async (file) => {
+                if (file.path) {
+                    try {
+                        await fs.promises.unlink(file.path);
+                    } catch (cleanupError) {
+                        if (cleanupError.code !== 'ENOENT') {
+                            console.warn(
+                                '⚠️ No se pudo limpiar archivo temporal:',
+                                cleanupError.message
+                            );
+                        }
+                    }
+                }
+            }));
+
+            const [duplicateRows] = await executeQuery(
+                `SELECT order_id, order_number, payment_status, created_at
+                 FROM returns_requests
+                 WHERE order_id = ?
+                 LIMIT 1`,
+                [orderIdForStorage]
+            );
+
+            const existingRequest = duplicateRows && duplicateRows[0]
+                ? duplicateRows[0]
+                : null;
+
+            return res.status(409).json({
+                success: false,
+                code: 'ORDER_ALREADY_HAS_REQUEST',
+                message: 'Esta orden ya tiene una solicitud de devolución o cambio registrada. No es posible crear otra solicitud para la misma orden.',
+                requestId: existingRequest ? existingRequest.order_id : orderIdForStorage,
+                orderNumber: existingRequest
+                    ? (existingRequest.order_number || normalizedOrderNumber || null)
+                    : (normalizedOrderNumber || null),
+                requestStatus: existingRequest
+                    ? (existingRequest.payment_status || 'pending')
+                    : 'pending',
+                createdAt: existingRequest ? (existingRequest.created_at || null) : null
+            });
+        }
+
+        // order_id es la clave primaria lógica de la solicitud; úsalo como identificador
         const requestOrderId = orderIdForStorage;
         if (!isDefectRequest) {
             console.log(`ℹ️ MyeShip: guia se genera despues de pago aprobado (order_id=${requestOrderId})`);
