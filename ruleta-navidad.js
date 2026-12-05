@@ -15,7 +15,10 @@
  *
  * Variables de entorno:
  *   SHOP_DOMAIN              (ya existe en el portal) monbleu1221.myshopify.com
- *   SHOPIFY_ACCESS_TOKEN     (ya existe en el portal) — necesita el scope write_discounts
+ *   SHOPIFY_ACCESS_TOKEN     (ya existe en el portal) — sólo se usa si no hay client id/secret
+ *   RULETA_CLIENT_ID         ID de cliente de la app del Dev Dashboard (con write_discounts)
+ *   RULETA_CLIENT_SECRET     Secreto del cliente de esa app. Con estos dos, la ruleta pide su
+ *                            propio token (dura 24 h) y lo renueva sola; el portal no se toca.
  *                            (también acepta SHOPIFY_STORE_DOMAIN / SHOPIFY_ADMIN_TOKEN)
  *   SHOPIFY_API_VERSION      opcional, default 2025-10
  *   REGALO_VARIANT_ID        id numérico de la variante del producto "Regalo sorpresa"
@@ -33,6 +36,8 @@ const SHOP = (() => {
   return d && !d.includes('.') ? `${d}.myshopify.com` : d;
 })();
 const TOKEN = process.env.SHOPIFY_ADMIN_TOKEN || process.env.SHOPIFY_ACCESS_TOKEN;
+const CLIENT_ID = (process.env.RULETA_CLIENT_ID || '').trim();
+const CLIENT_SECRET = (process.env.RULETA_CLIENT_SECRET || '').trim();
 const API_VERSION = process.env.SHOPIFY_API_VERSION || '2025-10';
 const REGALO_VARIANT_ID = process.env.REGALO_VARIANT_ID;
 const MAX_PER_IP = parseInt(process.env.RULETA_MAX_PER_IP || '3', 10);
@@ -70,13 +75,39 @@ function generarCodigo(premio) {
   return `${pref}-${s}`; // ej. NAV15-K7Q2MX, REGALO-8HZ3TP
 }
 
-async function adminGraphQL(query, variables) {
+// Token de la app del Dev Dashboard (client credentials). Shopify lo da por 24 h;
+// se guarda en memoria y se pide uno nuevo 10 min antes de que venza.
+let tokenCache = null; // { value, exp }
+async function obtenerToken(forzar) {
+  if (!CLIENT_ID || !CLIENT_SECRET) return TOKEN;
+  if (!forzar && tokenCache && Date.now() < tokenCache.exp) return tokenCache.value;
+  const res = await fetch(`https://${SHOP}/admin/oauth/access_token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body: new URLSearchParams({ grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET }),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json.access_token) {
+    throw new Error(`Token Shopify ${res.status}: ${JSON.stringify(json).slice(0, 300)}`);
+  }
+  const vida = Number(json.expires_in || 86399) * 1000;
+  tokenCache = { value: json.access_token, exp: Date.now() + vida - 10 * 60 * 1000 };
+  return tokenCache.value;
+}
+
+async function adminGraphQL(query, variables, reintento) {
+  const token = await obtenerToken();
   const res = await fetch(`https://${SHOP}/admin/api/${API_VERSION}/graphql.json`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': TOKEN },
+    headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': token },
     body: JSON.stringify({ query, variables }),
   });
   const json = await res.json().catch(() => ({}));
+  // Token vencido o revocado: se pide uno nuevo y se reintenta una vez
+  if (res.status === 401 && CLIENT_ID && !reintento) {
+    tokenCache = null;
+    return adminGraphQL(query, variables, true);
+  }
   if (!res.ok || json.errors) {
     throw new Error(`Shopify ${res.status}: ${JSON.stringify(json.errors || json).slice(0, 500)}`);
   }
@@ -156,8 +187,9 @@ function ipHash(req) {
  */
 function createRuletaRouter({ pool, logger = console }) {
   // Nunca tumba el portal: si falta config, sólo /api/ruleta responde 503
-  const configOk = !!(SHOP && TOKEN);
-  if (!configOk) logger.warn('Ruleta: faltan SHOP_DOMAIN / SHOPIFY_ACCESS_TOKEN; /api/ruleta desactivada');
+  const configOk = !!(SHOP && (TOKEN || (CLIENT_ID && CLIENT_SECRET)));
+  if (!configOk) logger.warn('Ruleta: faltan SHOP_DOMAIN y token o RULETA_CLIENT_ID/SECRET; /api/ruleta desactivada');
+  if (!CLIENT_ID || !CLIENT_SECRET) logger.warn('Ruleta: sin RULETA_CLIENT_ID/SECRET; se usa SHOPIFY_ACCESS_TOKEN (necesita write_discounts)');
   if (!REGALO_VARIANT_ID) logger.warn('Ruleta: falta REGALO_VARIANT_ID; el premio "regalo" fallará');
 
   const router = express.Router();
