@@ -55,6 +55,19 @@ if (missingMyeShipConfig.length > 0) {
 const app = express();
 // Render/Cloudflare sends X-Forwarded-For; trust proxy so rate limit can read it
 app.set('trust proxy', 1);
+// --- RULETA NAVIDEÑA (checkout de monbleu.mx) ---
+// Va ANTES del CORS global: ese CORS rechaza cualquier origen que no sea cambios.monbleu.mx
+// y la ruleta se llama desde la tienda. La ruleta trae su propio CORS (sólo monbleu.mx).
+// La base de datos se crea más abajo, así que se pasa un "pool" que la busca al usarse.
+const { createRuletaRouter } = require('./ruleta-navidad');
+app.use('/api/ruleta', createRuletaRouter({
+    pool: { query: (...args) => {
+        if (!dbPool || !isPostgreSQL) return Promise.reject(new Error('Ruleta: requiere PostgreSQL'));
+        return dbPool.query(...args);
+    } },
+    logger: pino({ level: process.env.LOG_LEVEL || 'info' })
+}));
+
 // CORS personalizado para soportar 'null' y orígenes específicos
 const allowedOrigins = [
     'http://localhost:5500',
