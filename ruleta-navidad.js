@@ -105,7 +105,6 @@ async function crearDescuento(premio, code, expiresAt) {
     usageLimit: 1,
     appliesOncePerCustomer: true,
     context: { all: 'ALL' },
-    tags: ['ruleta-navidad'],
   };
 
   const input = premio.type === 'gift'
