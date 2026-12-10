@@ -22,7 +22,7 @@
  *                            (también acepta SHOPIFY_STORE_DOMAIN / SHOPIFY_ADMIN_TOKEN)
  *   SHOPIFY_API_VERSION      opcional, default 2025-10
  *   REGALO_VARIANT_ID        id numérico de la variante del producto "Regalo sorpresa"
- *   RULETA_WEIGHTS           opcional, pesos 10/15/20/25/regalo. Default "45,28,15,9,3"
+ *   RULETA_WEIGHTS           opcional, pesos 10/15/20/25/regalo. Default "967,1,1,1,30"
  *   RULETA_MAX_PER_IP        opcional, giros por IP cada 24 h. Default 3
  *   RULETA_ALLOWED_ORIGINS   opcional, default "https://monbleu.mx,https://www.monbleu.mx"
  *   RULETA_HASH_SALT         opcional, sal para guardar la IP hasheada (no en claro)
@@ -46,8 +46,21 @@ const VIGENCIA_MS = 60 * 60 * 1000; // 1 hora
 const ALLOWED_ORIGINS = (process.env.RULETA_ALLOWED_ORIGINS || 'https://monbleu.mx,https://www.monbleu.mx')
   .split(',').map((s) => s.trim()).filter(Boolean);
 
-// Orden fijo: 10%, 15%, 20%, 25%, regalo. El 10% es el más probable y el regalo el menos.
-const pesos = (process.env.RULETA_WEIGHTS || '45,28,15,9,3').split(',').map(Number);
+// Orden fijo: 10%, 15%, 20%, 25%, regalo.
+// Default "967,1,1,1,30" (sobre 1000): 15/20/25 = 0.1% cada uno, regalo 3%, 10% = 96.7%.
+// Acepta enteros o decimales (ej. "0.967,0.001,0.001,0.001,0.03"). Si RULETA_WEIGHTS
+// viene mal escrito, se usa el default en vez de tumbar /spin.
+const PESOS_DEFAULT = '967,1,1,1,30';
+const pesos = (() => {
+  const leer = (txt) => String(txt).split(',').map((s) => Number(s.trim()));
+  let p = leer(process.env.RULETA_WEIGHTS || PESOS_DEFAULT);
+  if (p.length !== 5 || p.some((n) => !Number.isFinite(n) || n < 0) || p.every((n) => n === 0)) {
+    p = leer(PESOS_DEFAULT);
+  }
+  // crypto.randomInt sólo acepta enteros: si hay decimales, se escalan
+  if (!p.every(Number.isInteger)) p = p.map((n) => Math.round(n * 1e6));
+  return p;
+})();
 const PREMIOS = [
   { id: 'off10',  label: '10% OFF',         type: 'percent', value: 0.10, weight: pesos[0] },
   { id: 'off15',  label: '15% OFF',         type: 'percent', value: 0.15, weight: pesos[1] },
@@ -127,6 +140,16 @@ const DESACTIVAR_DESCUENTO = `
     discountCodeDeactivate(id: $id) { userErrors { field message } }
   }`;
 
+/* Compatibilidad: el premio SÓLO se combina con BESTSELLERCOMBO y 3x2TEE.
+   Esos dos son descuentos automáticos de producto que ya aceptan combinarse
+   con descuentos de pedido y de producto, así que basta con productDiscounts: true.
+   Los demás códigos de la tienda (10OFF, 15OFF, 20OFF, 200_OFF, SFever15, MELI15,
+   FAVORITO10, 10FS) tienen todo en false y no entran. El código de envío "Envio"
+   queda fuera porque shippingDiscounts va en false.
+   Ojo: si creas otro descuento automático de producto que acepte descuentos de
+   pedido, también se combinaría con la ruleta. */
+const COMBINA = { orderDiscounts: false, productDiscounts: true, shippingDiscounts: false };
+
 async function crearDescuento(premio, code, expiresAt) {
   const base = {
     title: `Ruleta Navidad · ${premio.label} · ${code}`,
@@ -141,18 +164,17 @@ async function crearDescuento(premio, code, expiresAt) {
   const input = premio.type === 'gift'
     ? {
         ...base,
-        // 100% sobre la variante del regalo; se combina con lo que ya traiga el pedido
+        // 100% sobre la variante del regalo
         customerGets: {
           value: { percentage: 1.0 },
           items: { products: { productVariantsToAdd: [`gid://shopify/ProductVariant/${REGALO_VARIANT_ID}`] } },
         },
-        combinesWith: { orderDiscounts: true, productDiscounts: true, shippingDiscounts: true },
+        combinesWith: COMBINA,
       }
     : {
         ...base,
         customerGets: { value: { percentage: premio.value }, items: { all: true } },
-        // No se suma a otros descuentos de pedido (ej. 15% primera compra); sí con envío
-        combinesWith: { orderDiscounts: false, productDiscounts: false, shippingDiscounts: true },
+        combinesWith: COMBINA,
       };
 
   const data = await adminGraphQL(CREAR_DESCUENTO, { input });
